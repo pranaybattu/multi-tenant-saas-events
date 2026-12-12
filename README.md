@@ -1,6 +1,151 @@
 # multi-tenant-saas-events
 
-An immutable, multi-tenant usage-events store: events arrive from Kafka, land in Postgres once, and tenants read their own usage through a FastAPI read API.
+An immutable, multi-tenant usage-events store. Tenants send usage events through Kafka; each event
+lands in Postgres exactly once; tenants read only their own usage through a FastAPI read API.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    P[Tenant services<br/>producers] -->|usage events<br/>key = tenant_id| K[(Kafka<br/>usage-events<br/>12 partitions)]
+    K --> C1[ingest consumer 1]
+    K --> C2[ingest consumer 2]
+    K --> C3[ingest consumer 3]
+    K -.->|bad messages| DLQ[(usage-events-dlq)]
+    C1 & C2 & C3 --> PBW[PgBouncer<br/>primary]
+    PBW --> PG[(Postgres primary<br/>usage_events · daily partitions<br/>usage_rollup · 15-min buckets<br/>ingest_watermarks)]
+    PG ==>|async streaming<br/>replication| R[(Postgres replica<br/>read-only)]
+    T[Tenant clients] -->|X-API-Key| LB[nginx]
+    LB --> A1[API replica 1]
+    LB --> A2[API replica 2]
+    A1 & A2 --> PBR[PgBouncer<br/>replica] --> R
+    M[migrate job<br/>alembic] -.-> PG
+```
+
+Writes and reads never share a database node: consumers write to the primary, the API reads
+from the replica. Row-level security limits every API query to the caller's tenant.
+
+### Write path (exactly once)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Pr as Producer
+    participant K as Kafka
+    participant C as Ingest consumer
+    participant DB as Postgres primary
+    Pr->>K: event {event_id, tenant_id, event_type, quantity, occurred_at}
+    C->>K: poll batch (auto-commit off)
+    C->>C: validate; invalid → DLQ
+    C->>DB: BEGIN
+    C->>DB: insert usage_events ... ON CONFLICT DO NOTHING RETURNING
+    Note over C,DB: only rows actually inserted come back,<br/>so duplicates add nothing
+    C->>DB: upsert usage_rollup (15-min bucket) sorted by key
+    C->>DB: upsert ingest_watermarks = greatest(old, max occurred_at)
+    C->>DB: COMMIT
+    C->>K: commit offsets
+    Note over C,K: crash before this step → batch redelivered,<br/>primary key absorbs it
+```
+
+### Read path
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Tenant client
+    participant LB as nginx
+    participant A as API replica
+    participant R as Postgres replica
+    T->>LB: GET /v1/usage?from&to (X-API-Key)
+    LB->>A: round-robin
+    A->>A: sha256(key) → tenant (60 s cache)
+    alt unknown key
+        A-->>T: 401
+    end
+    A->>R: BEGIN; set app.tenant_id, statement_timeout
+    A->>R: sum usage_rollup by day in tenant time zone
+    A->>R: min(watermark) as as_of
+    A->>R: COMMIT
+    A-->>T: 200 {buckets, as_of}
+    Note over A,T: timeout → 503 with Retry-After
+```
+
+## Quick start
+
+One command starts the whole stack (Postgres primary + replica, PgBouncer, Kafka, migrations,
+3 ingest consumers, 2 API replicas behind nginx):
+
+```sh
+make up
+```
+
+Then load the dataset and run the load tests:
+
+```sh
+make seed                              # 50M events, 1,000 tenants, 90 days (~7 min)
+curl -H 'X-API-Key: test-key-1' 'localhost:8000/v1/usage?from=2026-12-01&to=2026-12-07'
+make loadtest-steady DURATION=5m       # writes + reads, then a consistency check
+```
+
+Needs Docker with ~7 GB memory and **~25 GB free disk**: the primary and the replica each hold
+a full copy of the 50M-event dataset (~11 GB). For a smaller run: `make seed EVENTS=5000000`.
+
+## Key decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Tenant isolation | Shared tables + Postgres row-level security (`FORCE`), tenant set per transaction | One schema per tenant does not scale to thousands of tenants; RLS fails closed (no tenant set → no rows) |
+| Write path | Kafka → consumers → Postgres, not HTTP → Postgres | Absorbs bursts; a slow database delays freshness instead of failing writes |
+| Exactly-once | Primary key `(tenant_id, occurred_at, event_id)` + `on conflict do nothing`; Kafka offsets committed after the DB commit | Redelivery or a full replay changes nothing |
+| Fast reads | 15-minute UTC rollup updated in the same transaction as the raw insert, only for rows actually inserted | Reads scan thousands of rollup rows, not millions of events; rollup can never drift from raw |
+| Time zones | Store UTC buckets, cut into the tenant's local days at read time | 15 min divides every real UTC offset (+05:30, +05:45) |
+| Concurrency | READ COMMITTED; rollup upserts sorted by key; one consumer per partition; optional rollup shards for whales | No deadlocks; whale hot rows can be spread |
+| Read scaling | Reads on a streaming replica, writes on the primary, PgBouncer (transaction pooling) in front of each | Reads never compete with ingest; connections stay bounded |
+| Partitioning | Daily `usage_events`, monthly `usage_rollup`, created ahead by `ensure_partitions()` | Pruning on time ranges; old data drops as a partition, not a delete |
+| Freshness | Each response carries `as_of` (oldest consumer watermark) | Callers know how current the numbers are |
+| Guards | `statement_timeout` per request (→ 503), 366-day range cap, API-key cache (60 s) | One heavy query cannot starve others |
+
+## Numbers measured
+
+All on a MacBook (Apple M2 Pro), Docker Desktop VM with 10 CPUs / 8 GB.
+
+| What | Result |
+|---|---|
+| Seed 50M events (Postgres 17, 8 loaders) | **7.1 min**: load 161 s, rollup 108 s, vacuum 98 s |
+| Dataset size at 50M | `usage_events` 7.07 GiB, `usage_rollup` 3.60 GiB (21.1M rows) |
+| Seed 5M events | 23.4 s |
+| Load order | Primary-key order 6.7 s vs random order 10.8 s for 5M rows |
+| Kafka producer rate | 1,199 ev/s at a 1,200 target; 4,994 ev/s at 5,000; 0 errors |
+| Rollup vs raw consistency at 50M | 0 drift (check takes 43 s); a deliberate +1 change is caught |
+| End-to-end on the full stack | Same event sent twice → stored once; visible on the replica and through the API; correct IST day |
+| Tests | 53 passing (unit + integration against real Postgres, including cross-tenant isolation) |
+| Read latency under load (k6) | **Not yet measured on the full stack** – run `make loadtest-reads`; targets below |
+
+## How we know it's fast
+
+- **By design:** every read hits the rollup by primary-key range `(tenant_id, bucket)`, so a
+  90-day query reads at most ~8,640 buckets per event type, whatever the tenant's event count.
+  Raw events are only read through keyset pagination (no `OFFSET`).
+- **By measurement:** the k6 suite has hard thresholds and fails the run if they are missed:
+  p99 < 50 ms for 7- and 30-day windows, < 150 ms for 90-day windows and for non-whale tenants
+  while the whale is busy, error rate < 0.1%. Results go to `loadtest/results/`.
+- **Under write load:** `loadtest-steady` (116 ev/s) and `loadtest-peak` (1,200 ev/s) run reads
+  at the same time, then wait for consumer lag to drain and check rollup = raw.
+- **Correctness under replay:** `loadtest-replay` rewinds the consumer group one hour and
+  fails if any total changes.
+
+## What breaks first at 10× (500M events, ~12k ev/s peak)
+
+1. **Single-node storage and memory.** ~70 GB raw + ~36 GB rollup per copy. The rollup no
+   longer fits in memory, so 90-day reads go to disk and p99 climbs first. Fix: add hourly and
+   daily rollup tiers for long windows, and a retention policy that drops old raw partitions.
+2. **Primary write throughput (WAL and fsync).** One primary takes every insert and rollup
+   upsert. Fix: bigger batches, then shard by tenant (e.g. Citus) so writes spread across nodes.
+3. **Ingest parallelism.** Consumers are capped by 12 partitions. Fix: more partitions (keyed
+   by tenant, whales split with `ROLLUP_SHARDS`).
+4. **Replica lag.** One async replica replays every write; under peak `as_of` falls behind.
+   Fix: more replicas, or read the newest bucket from the primary.
+5. **Single Kafka broker.** No redundancy. Fix: a 3-broker cluster with replication factor 3.
 
 ## Running locally
 
@@ -50,8 +195,7 @@ Three ingest consumers start with the stack; `--scale ingest=N` changes that (up
 
 ## Seeding and load testing
 
-Everything here runs against the compose stack (`docker compose up -d`, plus `--profile ingest`
-for the consumers). Make targets read their knobs from the environment or the command line,
+Everything here runs against the compose stack (`make up`). Make targets read their knobs from the environment or the command line,
 e.g. `make loadtest-steady DURATION=2m`. Results land in `loadtest/results/` (gitignored).
 
 ### Seed 50M events
