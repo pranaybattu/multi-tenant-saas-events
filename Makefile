@@ -41,3 +41,22 @@ ps: ## Show service status
 
 psql: ## psql into the primary as the schema owner
 	docker compose exec postgres-primary psql -U postgres -d usage
+
+# Seeding and load testing (see README). Owner URL defaults to the compose primary.
+seed loadtest-%: export MIGRATION_DATABASE_URL ?= postgresql://postgres:postgres@localhost:5432/usage
+EVENTS ?= 50000000
+TENANTS ?= 1000
+DAYS ?= 90
+JOBS ?= 8
+seed: ## Bulk-load synthetic data (EVENTS TENANTS DAYS JOBS; SEED_ARGS=--truncate to replace)
+	uv run python -m scripts.seed --events $(EVENTS) --tenants $(TENANTS) --days $(DAYS) --jobs $(JOBS) $(SEED_ARGS)
+
+LOADTESTS := reads steady peak whale replay check
+$(addprefix loadtest-,$(LOADTESTS)): loadtest-%:
+	loadtest/run.sh $*
+loadtest-reads: ## k6 reads only (READ_RATE, DURATION=5m)
+loadtest-steady: ## 116 ev/s + reads for 30m, then consistency check (DURATION, RATE)
+loadtest-peak: ## 1,200 ev/s + reads for 15m, then consistency check (DURATION, RATE)
+loadtest-whale: ## Hold tenant 1 for BACKLOG=1h, release, measure catch-up (CATCHUP=30m)
+loadtest-replay: ## Rewind consumer group REWIND=PT1H; totals must not change
+loadtest-check: ## Raw vs rollup totals per tenant and UTC day; exits 1 on drift
