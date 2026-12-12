@@ -1,0 +1,223 @@
+# Local stack: Postgres primary + streaming replica behind PgBouncer, Kafka (KRaft), the read
+# API behind nginx, and the ingest consumers. Passwords are dev-only defaults; override them in
+# a `.env` file next to this one (see README "Running locally"). Host ports are overridable too.
+
+name: usage-metering
+
+x-app: &app
+  build: .
+  image: usage-metering:local
+  restart: unless-stopped
+  environment: &app-env
+    APP_ENV: local
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    DB_POOL_SIZE: 10
+    DB_STATEMENT_TIMEOUT_MS: 2000
+    KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+    KAFKA_TOPIC: usage-events
+    KAFKA_DLQ_TOPIC: usage-events-dlq
+    KAFKA_GROUP_ID: usage-ingest
+
+x-db-passwords: &db-passwords
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+  REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+  API_DB_PASSWORD: ${API_DB_PASSWORD:-api}
+  INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD:-ingest}
+
+services:
+  postgres-primary:
+    image: postgres:17
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      <<: *db-passwords
+      POSTGRES_DB: usage
+    volumes:
+      - pg-primary:/var/lib/postgresql/data
+      - ./docker/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./docker/postgres/primary-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    ports: ["${POSTGRES_PRIMARY_PORT:-5432}:5432"]
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d usage"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 1536M }
+
+  postgres-replica:
+    image: postgres:17
+    entrypoint: ["/usr/local/bin/replica-entrypoint.sh"]
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      <<: *db-passwords
+    volumes:
+      - pg-replica:/var/lib/postgresql/data
+      - ./docker/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./docker/postgres/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    ports: ["${POSTGRES_REPLICA_PORT:-5433}:5432"]
+    shm_size: 256m
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    healthcheck:
+      # Healthy only once it is up *and* replaying as a standby.
+      test: ["CMD-SHELL", "[ \"$(psql -U postgres -d usage -tAc 'select pg_is_in_recovery()')\" = t ]"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 1G }
+
+  pgbouncer-primary: &pgbouncer
+    image: edoburu/pgbouncer:v1.26.1-p0
+    entrypoint: ["/etc/pgbouncer/entrypoint.sh"]
+    command: ["/etc/pgbouncer/primary.ini"]
+    environment:
+      <<: *db-passwords
+    volumes:
+      - ./docker/pgbouncer:/etc/pgbouncer:ro
+    ports: ["${PGBOUNCER_PRIMARY_PORT:-6432}:5432"]
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 64M }
+
+  pgbouncer-replica:
+    <<: *pgbouncer
+    command: ["/etc/pgbouncer/replica.ini"]
+    ports: ["${PGBOUNCER_REPLICA_PORT:-6433}:5432"]
+    depends_on:
+      postgres-replica: { condition: service_healthy }
+
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # INTERNAL for containers (kafka:19092), EXTERNAL for the host (localhost:9092).
+      KAFKA_LISTENERS: INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://localhost:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports: ["${KAFKA_PORT:-9092}:9092"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 1G }
+
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        t=/opt/kafka/bin/kafka-topics.sh
+        $$t --bootstrap-server kafka:19092 --create --if-not-exists --topic usage-events --partitions 12 --replication-factor 1
+        $$t --bootstrap-server kafka:19092 --create --if-not-exists --topic usage-events-dlq --partitions 3 --replication-factor 1
+        $$t --bootstrap-server kafka:19092 --describe --topic usage-events,usage-events-dlq | grep PartitionCount
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      # Schema owner, straight to the primary: DDL must not go through transaction pooling.
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres-primary:5432/usage
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 256M }
+
+  api:
+    <<: *app
+    command: ["uvicorn", "usage_metering.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    environment:
+      <<: *app-env
+      WRITE_DATABASE_URL: postgresql+asyncpg://api:${API_DB_PASSWORD:-api}@pgbouncer-primary:5432/usage
+      READ_DATABASE_URL: postgresql+asyncpg://api:${API_DB_PASSWORD:-api}@pgbouncer-replica:5432/usage
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      pgbouncer-primary: { condition: service_healthy }
+      pgbouncer-replica: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "2", memory: 1G }
+
+  lb:
+    image: nginx:1.29-alpine
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports: ["${API_PORT:-8000}:8000"]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/nginx-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 64M }
+
+  ingest:
+    <<: *app
+    # Opt-in until the ingest consumer lands (it exits "not implemented" on main):
+    #   docker compose --profile ingest up -d
+    profiles: [ingest]
+    command: ["python", "-m", "usage_metering.ingest"]
+    environment:
+      <<: *app-env
+      WRITE_DATABASE_URL: postgresql+asyncpg://ingest:${INGEST_DB_PASSWORD:-ingest}@pgbouncer-primary:5432/usage
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      pgbouncer-primary: { condition: service_healthy }
+      kafka-init: { condition: service_completed_successfully }
+    deploy:
+      replicas: 3
+      resources:
+        limits: { cpus: "1", memory: 384M }
+
+volumes:
+  pg-primary:
+  pg-replica:
+  kafka-data:

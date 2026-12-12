@@ -1,0 +1,10 @@
+# Only pyproject/uv.lock/README, src and alembic are needed to build.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!alembic/
+!alembic.ini
+**/__pycache__
+**/*.py[cod]
