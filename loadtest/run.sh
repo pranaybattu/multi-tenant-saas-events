@@ -74,12 +74,12 @@ replay)
     # Rewind the consumer group by REWIND and let it re-consume: dedup must keep every total
     # unchanged and the rollup must still equal raw. The group must be idle to reset offsets.
     check --snapshot "$out-before.json"
-    $COMPOSE --profile ingest stop ingest
+    $COMPOSE stop ingest
     $COMPOSE exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh \
         --bootstrap-server localhost:19092 --group "${KAFKA_GROUP_ID:-usage-ingest}" \
         --topic usage-events --reset-offsets --by-duration "${REWIND:-PT1H}" --execute |
         tee "$out-reset.txt"
-    $COMPOSE --profile ingest start ingest
+    $COMPOSE start ingest
     sleep 5
     lag --until-lag 0 --interval 2 --timeout 1800
     check --compare "$out-before.json"
