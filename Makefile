@@ -31,7 +31,7 @@ down: ## Stop the stack (keeps data volumes)
 	docker compose down
 
 nuke: ## Stop the stack and DELETE its data volumes (Postgres, Kafka)
-	docker compose --profile ingest down -v
+	docker compose down -v
 
 logs: ## Follow logs of all services
 	docker compose logs -f --tail=100

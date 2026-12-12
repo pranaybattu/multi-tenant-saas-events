@@ -201,9 +201,6 @@ services:
 
   ingest:
     <<: *app
-    # Opt-in until the ingest consumer lands (it exits "not implemented" on main):
-    #   docker compose --profile ingest up -d
-    profiles: [ingest]
     command: ["python", "-m", "usage_metering.ingest"]
     environment:
       <<: *app-env
