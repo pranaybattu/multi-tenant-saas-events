@@ -46,5 +46,4 @@ The values in `.env.example` point a process on the host at this stack (`uv run 
 
 Scaling: `docker compose up -d --scale api=3` (nginx picks up new containers within seconds).
 
-The ingest consumers are behind the `ingest` profile until the consumer is implemented:
-`docker compose --profile ingest up -d` starts three of them.
+Three ingest consumers start with the stack; `--scale ingest=N` changes that (up to the 12 topic partitions).
