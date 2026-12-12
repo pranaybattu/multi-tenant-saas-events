@@ -36,7 +36,7 @@ sequenceDiagram
     participant DB as Postgres primary
     Pr->>K: event {event_id, tenant_id, event_type, quantity, occurred_at}
     C->>K: poll batch (auto-commit off)
-    C->>C: validate; invalid → DLQ
+    C->>C: validate, invalid → DLQ
     C->>DB: BEGIN
     C->>DB: insert usage_events ... ON CONFLICT DO NOTHING RETURNING
     Note over C,DB: only rows actually inserted come back,<br/>so duplicates add nothing
@@ -62,7 +62,7 @@ sequenceDiagram
     alt unknown key
         A-->>T: 401
     end
-    A->>R: BEGIN; set app.tenant_id, statement_timeout
+    A->>R: BEGIN, set app.tenant_id and statement_timeout
     A->>R: sum usage_rollup by day in tenant time zone
     A->>R: min(watermark) as as_of
     A->>R: COMMIT
