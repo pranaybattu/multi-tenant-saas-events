@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
 from sqlalchemy import text
 
 from usage_metering.core.config import get_settings
@@ -32,7 +31,6 @@ def create_app() -> FastAPI:
         title="Usage events",
         version="0.1.0",
         lifespan=lifespan,
-        default_response_class=ORJSONResponse,
     )
     app.include_router(usage_router)
 
